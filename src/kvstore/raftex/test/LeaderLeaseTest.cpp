@@ -63,6 +63,23 @@ TEST(LeaderLeaseTest, LaterSendExtendsLeaseAndResetDropsPreviousTerm) {
   EXPECT_TRUE(newTerm.canReplace(reset, 8, 100));
 }
 
+TEST(LeaderLeaseTest, SamplingBeforeLockCanMisjudgeExpiryAndRenewal) {
+  const LeaderLease previous{7, 100, 120};
+  const LeaderLease renewed{7, 180, 195};
+  const int64_t beforeLock = 190;
+  const int64_t afterLock = 200;
+  const int64_t interval = 100;
+
+  // The previous lease expires while the caller is waiting for the lock.
+  EXPECT_TRUE(previous.validAt(7, beforeLock, interval));
+  EXPECT_FALSE(previous.validAt(7, afterLock, interval));
+
+  // A concurrent acknowledgement can also be newer than the early sample.
+  ASSERT_TRUE(renewed.canReplace(previous, 7, interval));
+  EXPECT_FALSE(renewed.validAt(7, beforeLock, interval));
+  EXPECT_TRUE(renewed.validAt(7, afterLock, interval));
+}
+
 }  // namespace
 }  // namespace raftex
 }  // namespace nebula

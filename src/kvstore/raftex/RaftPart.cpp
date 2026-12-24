@@ -2257,19 +2257,30 @@ void RaftPart::recordLeaseAck(TermID requestTerm, int64_t sentUs, size_t replies
 }
 
 bool RaftPart::leaseValid() {
-  std::lock_guard<std::mutex> g(raftLock_);
-  // The caller's role check precedes raftLock_. Recheck before serving the read.
-  if (role_ != Role::LEADER || status_ != Status::RUNNING) {
-    return false;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    std::unique_lock<std::mutex> g(raftLock_);
+    if (role_ != Role::LEADER || status_ != Status::RUNNING) {
+      return false;
+    }
+    if (hosts_.empty()) {
+      return true;
+    }
+    if (!commitInThisTerm_) {
+      return false;
+    }
+    const auto interval = LeaderLease::intervalUs(FLAGS_raft_heartbeat_interval_secs);
+    const auto term = term_;
+    const auto lease = lease_;
+    // A lease still valid at the later monotonic sample was valid at the locked
+    // snapshot. On a miss, recheck under the lock once in case it was renewed.
+    if (attempt == 0) {
+      g.unlock();
+    }
+    if (lease.validAt(term, LeaderLease::nowUs(), interval)) {
+      return true;
+    }
   }
-  if (hosts_.empty()) {
-    return true;
-  }
-  if (!commitInThisTerm_) {
-    return false;
-  }
-  const auto interval = LeaderLease::intervalUs(FLAGS_raft_heartbeat_interval_secs);
-  return lease_.validAt(term_, LeaderLease::nowUs(), interval);
+  return false;
 }
 
 }  // namespace raftex
