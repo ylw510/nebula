@@ -946,8 +946,7 @@ void RaftPart::replicateLogs(folly::EventBase* eb,
   VLOG_IF(1, FLAGS_trace_raft) << idStr_ << "About to replicate logs in range ["
                                << iter.firstLogId() << ", " << lastLogId << "] to all peer hosts";
 
-  lastMsgSentDur_.reset();
-  auto beforeAppendLogUs = time::WallClock::fastNowInMicroSec();
+  const auto sentUs = LeaderLease::nowUs();
   collectNSucceeded(gen::from(hosts) |
                         gen::map([self = shared_from_this(),
                                   eb,
@@ -980,12 +979,15 @@ void RaftPart::replicateLogs(folly::EventBase* eb,
              prevLogId,
              prevLogTerm,
              pHosts = std::move(hosts),
-             beforeAppendLogUs](folly::Try<AppendLogResponses>&& result) mutable {
+             sentUs](folly::Try<AppendLogResponses>&& result) mutable {
         VLOG(4) << self->idStr_ << "Received enough response";
         CHECK(!result.hasException());
-        stats::StatsManager::addValue(kReplicateLogLatencyUs,
-                                      time::WallClock::fastNowInMicroSec() - beforeAppendLogUs);
+        const auto latencyUs = LeaderLease::elapsedUs(LeaderLease::nowUs(), sentUs);
+        if (latencyUs >= 0) {
+          stats::StatsManager::addValue(kReplicateLogLatencyUs, latencyUs);
+        }
         self->processAppendLogResponses(*result,
+                                        sentUs,
                                         eb,
                                         std::move(it),
                                         currTerm,
@@ -1000,6 +1002,7 @@ void RaftPart::replicateLogs(folly::EventBase* eb,
 }
 
 void RaftPart::processAppendLogResponses(const AppendLogResponses& resps,
+                                         int64_t sentUs,
                                          folly::EventBase* eb,
                                          AppendLogsIterator iter,
                                          TermID currTerm,
@@ -1081,14 +1084,11 @@ void RaftPart::processAppendLogResponses(const AppendLogResponses& resps,
         CHECK_EQ(lastLogId, lastCommitId);
         committedLogId_ = lastCommitId;
         committedLogTerm_ = lastCommitTerm;
-        auto nowCostMs = lastMsgSentDur_.elapsedInMSec();
-        auto nowTime = static_cast<uint64_t>(time::WallClock::fastNowInMilliSec());
-        if (nowTime - nowCostMs >= lastMsgAcceptedTime_ - lastMsgAcceptedCostMs_) {
-          lastMsgAcceptedCostMs_ = nowCostMs;
-          lastMsgAcceptedTime_ = nowTime;
-        }
+        recordLeaseAck(currTerm, sentUs, numSucceeded, quorum_);
 
-        if (!commitInThisTerm_) {
+        // commitLogs runs outside raftLock_. Do not mark a later term ready.
+        if (!commitInThisTerm_ && role_ == Role::LEADER && term_ == currTerm &&
+            status_ == Status::RUNNING) {
           commitInThisTerm_ = true;
           bgWorkers_->addTask(
               [self = shared_from_this(), term = term_] { self->onLeaderReady(term); });
@@ -1279,6 +1279,9 @@ bool RaftPart::processElectionResponses(const RaftPart::ElectionResponses& resul
       VLOG(1) << idStr_ << "Partition is elected as the new leader for term " << proposedTerm;
       term_ = proposedTerm;
       role_ = Role::LEADER;
+      // Publish the role and reset the old term's lease under the same lock.
+      lease_ = LeaderLease{};
+      commitInThisTerm_ = false;
       leader_ = addr_;
       isBlindFollower_ = false;
     }
@@ -1382,10 +1385,7 @@ bool RaftPart::handleElectionResponses(const ElectionResponses& resps,
         hosts = hosts_;
         bgWorkers_->addTask(
             [self = shared_from_this(), proposedTerm] { self->onElected(proposedTerm); });
-        lastMsgAcceptedTime_ = 0;
-        lastMsgAcceptedCostMs_ = 0;
       }
-      commitInThisTerm_ = false;
     }
     // reset host can't be executed with raftLock_, otherwise it may encounter deadlock
     for (auto& host : hosts) {
@@ -2070,7 +2070,7 @@ void RaftPart::sendHeartbeat() {
     hosts = hosts_;
   }
   auto eb = ioThreadPool_->getEventBase();
-  auto startMs = time::WallClock::fastNowInMilliSec();
+  const auto sentUs = LeaderLease::nowUs();
   collectNSucceeded(
       gen::from(hosts) |
           gen::map([self = shared_from_this(), eb, currTerm, commitLogId, prevLogId, prevLogTerm](
@@ -2088,7 +2088,7 @@ void RaftPart::sendHeartbeat() {
         return resp.get_error_code() == nebula::cpp2::ErrorCode::SUCCEEDED &&
                !hosts[index]->isLearner();
       })
-      .then([replica, hosts = std::move(hosts), startMs, currTerm, this](
+      .then([replica, hosts = std::move(hosts), sentUs, currTerm, this](
                 folly::Try<HeartbeatResponses>&& resps) {
         CHECK(!resps.hasException());
         size_t numSucceeded = 0;
@@ -2112,12 +2112,7 @@ void RaftPart::sendHeartbeat() {
         if (numSucceeded >= replica) {
           VLOG(4) << idStr_ << "Heartbeat is accepted by quorum";
           std::lock_guard<std::mutex> g(raftLock_);
-          auto nowTime = static_cast<uint64_t>(time::WallClock::fastNowInMilliSec());
-          auto nowCostMs = nowTime - startMs;
-          if (nowTime - nowCostMs >= lastMsgAcceptedTime_ - lastMsgAcceptedCostMs_) {
-            lastMsgAcceptedCostMs_ = nowCostMs;
-            lastMsgAcceptedTime_ = nowTime;
-          }
+          recordLeaseAck(currTerm, sentUs, numSucceeded, replica);
         }
       });
 }
@@ -2251,20 +2246,30 @@ void RaftPart::checkRemoteListeners(const std::set<HostAddr>& expected) {
   }
 }
 
+void RaftPart::recordLeaseAck(TermID requestTerm, int64_t sentUs, size_t replies, size_t required) {
+  const LeaderLease candidate{requestTerm, sentUs, LeaderLease::nowUs()};
+  const auto interval = LeaderLease::intervalUs(FLAGS_raft_heartbeat_interval_secs);
+  const bool accepted = status_ == Status::RUNNING && role_ == Role::LEADER &&
+                        replies >= required && candidate.canReplace(lease_, term_, interval);
+  if (accepted) {
+    lease_ = candidate;
+  }
+}
+
 bool RaftPart::leaseValid() {
   std::lock_guard<std::mutex> g(raftLock_);
+  // The caller's role check precedes raftLock_. Recheck before serving the read.
+  if (role_ != Role::LEADER || status_ != Status::RUNNING) {
+    return false;
+  }
   if (hosts_.empty()) {
     return true;
   }
   if (!commitInThisTerm_) {
     return false;
   }
-  // When majority has accepted a log, leader obtains a lease which last for
-  // heartbeat. However, we need to take off the net io time. On the left side
-  // of the inequality is the time duration since last time leader send a log
-  // (the log has been accepted as well)
-  return time::WallClock::fastNowInMilliSec() - lastMsgAcceptedTime_ <
-         FLAGS_raft_heartbeat_interval_secs * 1000 - lastMsgAcceptedCostMs_;
+  const auto interval = LeaderLease::intervalUs(FLAGS_raft_heartbeat_interval_secs);
+  return lease_.validAt(term_, LeaderLease::nowUs(), interval);
 }
 
 }  // namespace raftex

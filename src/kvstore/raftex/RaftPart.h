@@ -19,6 +19,7 @@
 #include "interface/gen-cpp2/raftex_types.h"
 #include "kvstore/Common.h"
 #include "kvstore/DiskManager.h"
+#include "kvstore/raftex/LeaderLease.h"
 #include "kvstore/raftex/SnapshotManager.h"
 
 namespace folly {
@@ -742,10 +743,14 @@ class RaftPart : public std::enable_shared_from_this<RaftPart> {
                      TermID prevLogTerm,
                      LogID prevLogId);
 
+  // Called under raftLock_ after a heartbeat or append reaches quorum.
+  void recordLeaseAck(TermID requestTerm, int64_t sentUs, size_t replies, size_t required);
+
   /**
    * @brief Handle the log append response, apply to state machine if necessary
    *
    * @param resps Responses of peers
+   * @param sentUs Steady clock at the start of this replication attempt
    * @param eb The eventbase when sent request, used for retry and continue as well
    * @param iter Log iterator, also used for continue to replicate remaining logs
    * @param currTerm The term when building the iterator
@@ -756,6 +761,7 @@ class RaftPart : public std::enable_shared_from_this<RaftPart> {
    * @param hosts The Host of raft peers
    */
   void processAppendLogResponses(const AppendLogResponses& resps,
+                                 int64_t sentUs,
                                  folly::EventBase* eb,
                                  AppendLogsIterator iter,
                                  TermID currTerm,
@@ -842,12 +848,7 @@ class RaftPart : public std::enable_shared_from_this<RaftPart> {
 
   // To record how long ago when the last leader message received
   time::Duration lastMsgRecvDur_;
-  // To record how long ago when the last log message was sent
-  time::Duration lastMsgSentDur_;
-  // To record when the last message was accepted by majority peers
-  uint64_t lastMsgAcceptedTime_{0};
-  // How long between last message was sent and was accepted by majority peers
-  uint64_t lastMsgAcceptedCostMs_{0};
+  LeaderLease lease_;
   // Make sure only one election is in progress
   std::atomic_bool inElection_{false};
   // Speed up first election when I don't know who is leader

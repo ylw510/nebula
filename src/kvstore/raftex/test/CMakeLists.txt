@@ -32,6 +32,7 @@ nebula_add_test(
         leader_election_test
     SOURCES
         LeaderElectionTest.cpp
+        LeaderLeaseTest.cpp
         RaftexTestBase.cpp
         TestShard.cpp
     OBJECTS
